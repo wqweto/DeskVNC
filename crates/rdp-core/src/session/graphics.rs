@@ -80,6 +80,10 @@ pub struct Graphics {
     /// The planar decoder's plane buffers, pooled rather than allocated per
     /// rectangle.
     planar_scratch: planar::PlanarScratch,
+    /// This server's compressed 32 bpp bitmaps are interleaved RLE and not
+    /// planar. Learned from the first one only the former can read, and kept
+    /// across a reset, because it is a property of the server.
+    interleaved_32: bool,
     /// Finished cursors by cache index. Stores the `CursorShape` rather than
     /// the wire form, so a cache hit is a clone of a small `Vec` and nothing
     /// is decoded twice.
@@ -110,6 +114,7 @@ impl Graphics {
             palette: Palette::default(),
             rle_scratch: Vec::new(),
             planar_scratch: planar::PlanarScratch::default(),
+            interleaved_32: false,
             pointers: vec![None; POINTER_CACHE],
         }
     }
@@ -288,40 +293,76 @@ impl Graphics {
         // interleaved RLE for 8, 15, 16 and 24, and the first byte of a planar
         // `FormatHeader` is a legal interleaved RLE order code (PRDRDP/04
         // §2.5). Guessing wrong produces a plausible picture that is wrong,
-        // which is worse than refusing.
+        // which is worse than refusing. VirtualBox breaks the rule at 32 bpp,
+        // and `decode_32` says why accepting that is not a guess.
+        let src = data.data.as_slice();
         match bpp {
-            32 => planar::decode(
-                data.data.as_slice(),
-                // A legacy `TS_BITMAP_DATA`'s alpha byte is meaningless, so
-                // the interleave writes a constant 255 rather than an alpha
-                // the renderer would honour (PRDRDP/04 §2.5).
-                false,
-                &mut self.planar_scratch,
-                &mut dst,
-            )
-            .map_err(|e| codec_error("planar", data, &e)),
-            8 | 15 | 16 | 24 => {
-                let need = rle::scratch_len(bpp, w, h)
-                    .map_err(|e| codec_error("interleaved rle", data, &e))?;
-                if self.rle_scratch.len() < need {
-                    self.rle_scratch.resize(need, 0);
-                }
-                let scratch = &mut self.rle_scratch[..need];
-                rle::decode_bpp(bpp, data.data.as_slice(), scratch, w, h)
-                    .map_err(|e| codec_error("interleaved rle", data, &e))?;
-                // The scratch holds wire pixels in wire row order, tightly
-                // packed, so the conversion is the second and last pass and
-                // the bottom up flip happens inside it.
-                let fmt = PixelFormat::from_legacy_bpp(bpp)
-                    .map_err(|e| codec_error("interleaved rle", data, &e.into()))?;
-                uncompressed::decode(fmt, scratch, fmt.row_bytes(w), &self.palette, &mut dst)
-                    .map_err(|e| codec_error("interleaved rle", data, &e))
-            }
+            32 => self
+                .decode_32(src, &mut dst)
+                .map_err(|e| codec_error("planar", data, &e)),
+            8 | 15 | 16 | 24 => self
+                .decode_interleaved(bpp, src, &mut dst)
+                .map_err(|e| codec_error("interleaved rle", data, &e)),
             other => Err(RdpError::Protocol(format!(
                 "a compressed bitmap at {other} bits per pixel is not a codec this client \
                  advertised (MS-RDPBCGR 2.2.9.1.1.3.1.2.2)"
             ))),
         }
+    }
+
+    /// A compressed 32 bpp bitmap: planar, except from VirtualBox, which
+    /// sends interleaved RLE with four byte pixels.
+    ///
+    /// Nothing in the bitmap header says which, so this is settled by decoding
+    /// and not by looking at the first byte. Both decoders demand that the
+    /// stream fill the bitmap and end there, so a stream the wrong one accepts
+    /// is a coincidence that needs a tiny bitmap. That is what the memory is
+    /// for: once a bitmap has shown which server this is, its codec goes
+    /// first.
+    ///
+    /// The error is the planar decoder's, which is the codec the
+    /// specification says the bitmap should have used.
+    fn decode_32(
+        &mut self,
+        src: &[u8],
+        dst: &mut DstView<'_>,
+    ) -> std::result::Result<(), rdp_codecs::DecodeError> {
+        if self.interleaved_32 && self.decode_interleaved(32, src, dst).is_ok() {
+            return Ok(());
+        }
+        // A legacy `TS_BITMAP_DATA`'s alpha byte is meaningless, so the
+        // interleave writes a constant 255 rather than an alpha the renderer
+        // would honour (PRDRDP/04 §2.5).
+        let Err(refused) = planar::decode(src, false, &mut self.planar_scratch, dst) else {
+            return Ok(());
+        };
+        if self.interleaved_32 || self.decode_interleaved(32, src, dst).is_err() {
+            return Err(refused);
+        }
+        tracing::info!("this server compresses 32 bpp bitmaps with interleaved RLE, not planar");
+        self.interleaved_32 = true;
+        Ok(())
+    }
+
+    /// An interleaved RLE bitmap, at any depth.
+    fn decode_interleaved(
+        &mut self,
+        bpp: u8,
+        src: &[u8],
+        dst: &mut DstView<'_>,
+    ) -> std::result::Result<(), rdp_codecs::DecodeError> {
+        let (w, h) = (dst.width(), dst.height());
+        let need = rle::scratch_len(bpp, w, h)?;
+        if self.rle_scratch.len() < need {
+            self.rle_scratch.resize(need, 0);
+        }
+        let scratch = &mut self.rle_scratch[..need];
+        rle::decode_bpp(bpp, src, scratch, w, h)?;
+        // The scratch holds wire pixels in wire row order, tightly packed, so
+        // the conversion is the second and last pass and the bottom up flip
+        // happens inside it.
+        let fmt = PixelFormat::from_legacy_bpp(bpp)?;
+        uncompressed::decode(fmt, scratch, fmt.row_bytes(w), &self.palette, dst)
     }
 
     /// Turn one pointer update into the event it means (PRDRDP/04 §6).
@@ -794,6 +835,51 @@ mod tests {
         // The default palette is a grayscale ramp, so index 0x11 is grey 0x11.
         // Wire row 2 is the top row of the picture: 0xEE 0xDD 0xCC 0xBB.
         assert_eq!(&pixels[0..4], &[0xee, 0xee, 0xee, 0xff]);
+    }
+
+    fn at_32(wire: &'static [u8]) -> BitmapUpdate<'static> {
+        let dest = RectInclusive {
+            left: 0,
+            top: 0,
+            right: 3,
+            bottom: 0,
+        };
+        let mut data = bitmap(dest, 4, 1, 32, wire);
+        data.flags = rdp_pdu::update::bitmap_flags::COMPRESSION;
+        BitmapUpdate {
+            rectangles: vec![data],
+        }
+    }
+
+    /// Four pixels of red as planar: `FormatHeader` NA, then raw red, green
+    /// and blue planes.
+    static PLANAR_32: &[u8] = &[0x20, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    /// The same as VirtualBox's interleaved RLE: a colour run of four.
+    static INTERLEAVED_32: &[u8] = &[0x64, 0x00, 0x00, 0xff, 0xff];
+
+    /// Both compressed 32 bpp forms decode, in any order: meeting one does not
+    /// shut out the other (#148).
+    #[test]
+    fn a_32bpp_bitmap_is_planar_or_virtualbox_interleaved_rle() {
+        let mut g = Graphics::new((64, 64));
+        for wire in [PLANAR_32, INTERLEAVED_32, INTERLEAVED_32, PLANAR_32] {
+            let (rects, _) = g.bitmap_update(&at_32(wire)).expect("decodes");
+            assert_eq!(rgba(&rects[0]).expect("rgba"), [255, 0, 0, 255].repeat(4));
+        }
+    }
+
+    /// A stream that is neither is still an error, and names the codec the
+    /// specification says it should have been.
+    #[test]
+    fn a_32bpp_bitmap_that_is_neither_is_refused() {
+        static WIRE: &[u8] = &[0x64, 0x00, 0x00, 0xff, 0xff, 0x00];
+        for known in [false, true] {
+            let mut g = Graphics::new((64, 64));
+            g.interleaved_32 = known;
+            let err = g.bitmap_update(&at_32(WIRE)).expect_err("a byte too many");
+            assert!(err.to_string().contains("planar"), "{err}");
+        }
     }
 
     /// A compressed bitmap at a depth no codec covers is refused by name,

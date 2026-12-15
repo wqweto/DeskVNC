@@ -2,9 +2,15 @@
 //! MS-RDPBCGR 3.1.9 for the decoding rules).
 //!
 //! A byte oriented run length scheme over the previously decoded scanline,
-//! defined for 8, 15, 16 and 24 bits per pixel. There is no 32 bpp form, so a
-//! compressed 32 bpp legacy bitmap is planar ([`crate::planar`]) or the update
-//! is malformed (PRDRDP/04 §2.4, §2.5).
+//! defined for 8, 15, 16 and 24 bits per pixel. The specification has no
+//! 32 bpp form: a compressed 32 bpp legacy bitmap is planar
+//! ([`crate::planar`], PRDRDP/04 §2.4, §2.5).
+//!
+//! VirtualBox sends one anyway (7.0, 2026-12-15): the same orders with a four
+//! byte pixel, blue, green, red and an unused byte. [`decode_bpp`] reads it at
+//! 32 and, at that depth only, also refuses a stream with bytes left over,
+//! because the caller has to tell it from planar and nothing in the bitmap
+//! header does.
 //!
 //! ## Why the destination here is wire pixels and not RGBA
 //!
@@ -31,7 +37,7 @@
 //!
 //! ## Generic over the pixel width, written once
 //!
-//! One decoder monomorphised into `u8`, `u16` and [`Rgb24`]. Writing it three
+//! One decoder monomorphised into `u8`, `u16`, [`Rgb24`] and `u32`. Writing it three
 //! times is how an implementation ends up with three subtly different bugs
 //! (PRDRDP/04 §4.4.4). `Rgb24` is a `u32` with the top byte masked off, so the
 //! whole decoder works in registers and only the store knows about three byte
@@ -168,6 +174,25 @@ impl Px for Rgb24 {
     }
     fn xor(self, other: Self) -> Self {
         Rgb24(self.0 ^ other.0)
+    }
+}
+
+/// VirtualBox's four byte pixel. The top byte is unused on the wire and
+/// [`crate::PixelFormat::BgrX32`] discards it on conversion, so whatever the
+/// XOR orders leave there does not matter.
+impl Px for u32 {
+    const BYTES: usize = 4;
+    const BLACK: Self = 0x0000_0000;
+    const WHITE: Self = 0xFFFF_FFFF;
+
+    fn read_le(src: &[u8]) -> Self {
+        u32::from_le_bytes([src[0], src[1], src[2], src[3]])
+    }
+    fn write_le(self, dst: &mut [u8]) {
+        dst[..4].copy_from_slice(&self.to_le_bytes());
+    }
+    fn xor(self, other: Self) -> Self {
+        self ^ other
     }
 }
 
@@ -393,7 +418,8 @@ fn read_px<P: Px>(r: &mut Reader<'_>) -> Result<P, DecodeError> {
     Ok(P::read_le(r.take(P::BYTES)?))
 }
 
-fn decode_px<P: Px>(src: &[u8], dst: &mut [u8], w: usize, h: usize) -> Result<(), DecodeError> {
+/// Decode a whole bitmap and return how many bytes of `src` were left over.
+fn decode_px<P: Px>(src: &[u8], dst: &mut [u8], w: usize, h: usize) -> Result<usize, DecodeError> {
     let total = w * h;
     let need = total * P::BYTES;
     if dst.len() < need {
@@ -406,7 +432,7 @@ fn decode_px<P: Px>(src: &[u8], dst: &mut [u8], w: usize, h: usize) -> Result<()
     // buffer that cannot be short (PRDRDP/04 §4.6.8 rule two).
     let dst = &mut dst[..need];
     if total == 0 {
-        return Ok(());
+        return Ok(src.len());
     }
 
     let mut r = Reader::new(src, "interleaved rle");
@@ -501,7 +527,7 @@ fn decode_px<P: Px>(src: &[u8], dst: &mut [u8], w: usize, h: usize) -> Result<()
         }
         insert_fg = false;
     }
-    Ok(())
+    Ok(r.remaining())
 }
 
 /// Bytes of scratch a decode of this geometry needs.
@@ -510,6 +536,7 @@ pub fn scratch_len(bits_per_pixel: u8, width: u16, height: u16) -> Result<usize,
         8 => 1,
         15 | 16 => 2,
         24 => 3,
+        32 => 4,
         other => {
             return Err(DecodeError::Range {
                 what: "interleaved rle bitsPerPixel",
@@ -532,7 +559,8 @@ pub fn scratch_len(bits_per_pixel: u8, width: u16, height: u16) -> Result<usize,
 /// concern.
 ///
 /// Returns [`DecodeError::Truncated`] if the stream ends before the bitmap is
-/// full and [`DecodeError::Range`] if an order would run past its end. It
+/// full and [`DecodeError::Range`] if an order would run past its end, or if a
+/// 32 bpp stream goes on after the bitmap is full. It
 /// cannot panic and it cannot loop without consuming input, because every
 /// iteration reads at least the one header byte.
 pub fn decode_bpp(
@@ -543,15 +571,25 @@ pub fn decode_bpp(
     height: u16,
 ) -> Result<(), DecodeError> {
     let (w, h) = (usize::from(width), usize::from(height));
-    match bits_per_pixel {
-        8 => decode_px::<u8>(src, dst, w, h),
-        15 | 16 => decode_px::<u16>(src, dst, w, h),
-        24 => decode_px::<Rgb24>(src, dst, w, h),
-        other => Err(DecodeError::Range {
-            what: "interleaved rle bitsPerPixel",
-            got: u32::from(other),
-        }),
+    let left = match bits_per_pixel {
+        8 => decode_px::<u8>(src, dst, w, h)?,
+        15 | 16 => decode_px::<u16>(src, dst, w, h)?,
+        24 => decode_px::<Rgb24>(src, dst, w, h)?,
+        32 => decode_px::<u32>(src, dst, w, h)?,
+        other => {
+            return Err(DecodeError::Range {
+                what: "interleaved rle bitsPerPixel",
+                got: u32::from(other),
+            })
+        }
+    };
+    if bits_per_pixel == 32 && left > 0 {
+        return Err(DecodeError::Range {
+            what: "interleaved rle trailing bytes",
+            got: left as u32,
+        });
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -743,10 +781,33 @@ mod tests {
     #[test]
     fn unsupported_depths_are_rejected() {
         let mut dst = [0u8; 16];
-        assert!(decode_bpp(32, &[], &mut dst, 2, 2).is_err());
+        assert!(decode_bpp(48, &[], &mut dst, 2, 2).is_err());
         assert!(decode_bpp(4, &[], &mut dst, 2, 2).is_err());
-        assert!(scratch_len(32, 2, 2).is_err());
+        assert!(scratch_len(48, 2, 2).is_err());
         assert_eq!(scratch_len(24, 2, 2).unwrap(), 12);
+    }
+
+    /// VirtualBox's four byte pixel. Colour run of two, colour image of one,
+    /// a black pixel, then a background run over the second row.
+    #[test]
+    fn a_32bpp_stream_has_four_byte_pixels_and_no_tail() {
+        let mut src = vec![0x62, 0xC0, 0x4E, 0x01, 0xFF];
+        src.extend_from_slice(&[0x81, 0x11, 0x22, 0x33, 0xFF]);
+        src.extend_from_slice(&[BLACK, 0x04]);
+        let mut dst = [0u8; 32];
+        decode_bpp(32, &src, &mut dst, 4, 2).unwrap();
+        let row = [
+            0xC0, 0x4E, 0x01, 0xFF, 0xC0, 0x4E, 0x01, 0xFF, 0x11, 0x22, 0x33, 0xFF, 0, 0, 0, 0,
+        ];
+        assert_eq!(dst[..16], row);
+        assert_eq!(dst[16..], row);
+        assert_eq!(scratch_len(32, 4, 2).unwrap(), 32);
+
+        src.push(0x00);
+        assert!(matches!(
+            decode_bpp(32, &src, &mut dst, 4, 2),
+            Err(DecodeError::Range { got: 1, .. })
+        ));
     }
 
     /// Every prefix of a valid stream must return an error rather than
@@ -812,6 +873,7 @@ mod tests {
                 let _ = decode_bpp(8, &tail, &mut dst, 64, 64);
                 let _ = decode_bpp(16, &tail, &mut dst, 32, 32);
                 let _ = decode_bpp(24, &tail, &mut dst, 16, 16);
+                let _ = decode_bpp(32, &tail, &mut dst, 32, 32);
             }
         }
     }

@@ -20,6 +20,7 @@ fn wire_bpp(bits_per_pixel: u8) -> usize {
         8 => 1,
         15 | 16 => 2,
         24 => 3,
+        32 => 4,
         other => panic!("interleaved RLE has no {other} bpp form"),
     }
 }
@@ -1515,7 +1516,7 @@ mod tests {
 
     #[test]
     fn interleaved_round_trips_at_every_colour_depth() {
-        for bits in [8u8, 15, 16, 24] {
+        for bits in [8u8, 15, 16, 24, 32] {
             let (w, h) = (61usize, 37usize);
             let wire = wire_image(bits, w, h);
             let encoded = interleaved(bits, &wire, w, h);

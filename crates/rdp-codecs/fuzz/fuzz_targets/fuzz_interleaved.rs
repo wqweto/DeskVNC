@@ -1,16 +1,16 @@
 //! Interleaved RLE, at every colour depth it is defined for
 //! (MS-RDPBCGR 2.2.9.1.1.3.1.2.4, PRDRDP/04 §4.4, AGENT_BRIEF D11).
 //!
-//! Every execution runs the same payload at 8, 15, 16 and 24 bits per pixel
-//! rather than drawing one depth from the input. The four are genuinely
+//! Every execution runs the same payload at 8, 15, 16, 24 and 32 bits per pixel
+//! rather than drawing one depth from the input. The five are genuinely
 //! different decoders: the pixel width changes the run arithmetic, the FGBG
 //! mask stride and the previous scanline the predictor reads, and 24 bpp is
 //! the only one whose pixel is not a machine integer. Drawing the depth would
-//! make coverage of the other three a question of whether the fuzzer happened
+//! make coverage of the other four a question of whether the fuzzer happened
 //! to flip that byte, which is not a question worth leaving open for the cost
-//! of three more executions of a decoder this cheap.
+//! of four more executions of a decoder this cheap.
 //!
-//! One drawn byte is fed in as well, so the rejection path for the 252
+//! One drawn byte is fed in as well, so the rejection path for the 251
 //! undefined depths is exercised too.
 //!
 //! The codec is two stages (PRDRDP/04 §11.2), and both are here: the order
@@ -25,8 +25,9 @@ use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use rdp_codecs::{rle, uncompressed, PixelFormat};
 
-/// The depths MS-RDPBCGR 2.2.9.1.1.3.1.2.4 defines. There is no 32 bpp form.
-const DEPTHS: [u8; 4] = [8, 15, 16, 24];
+/// The depths MS-RDPBCGR 2.2.9.1.1.3.1.2.4 defines, and the 32 bpp form
+/// VirtualBox adds.
+const DEPTHS: [u8; 5] = [8, 15, 16, 24, 32];
 
 fuzz_target!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
