@@ -103,6 +103,8 @@ field too, so 2,000 tests agreed with the decoder about bytes no server sends.
 That is the failure mode section 1 of this file exists to name, and it took one
 real connection to find four more of them.
 
+The orders update is the exception: see §1.9.
+
 ### 1.5 Server Redirection field order, and where the packet starts
 
 `crates/rdp-pdu/src/rdp/redirection.rs`.
@@ -310,6 +312,49 @@ against a real NSCodec server, only against this crate's own encoder, which is
 exactly the weakness that hid both planar faults: our encoder made the same
 assumption as our decoder, so the round trip agreed with itself at every colour
 loss level while the picture was wrong.
+
+### 1.9 SETTLED: what the VirtualBox remote display sends
+
+`crates/rdp-pdu/src/update/orders.rs`, `crates/rdp-core/src/session/graphics.rs`.
+
+VRDE (VirtualBox 7.0.12, captured 2026-12-15, #148) departs from what we expect
+of a server in three places, all after the connection is up.
+
+**A drawing order we said we do not support.** Around the first bitmaps of
+every connection comes one fast path update with code 0, at 1024 by 768:
+
+```text
+01 00 | 0d 0a 0c | 0c ff 03 ff 02 | 00 04 00 03
+count | flags, type, fields | bounds | nWidth, nHeight
+```
+
+One `OpaqueRect` of the whole desktop in black. It also settles the layout: the
+fast path orders body starts at `numberOrders` (MS-RDPEGDI 2.2.2.2), with
+neither the `updateType` of §1.4 nor the pads of the slow path form. Our
+`orderSupport` is all zero, so the server is wrong to send it, and nothing else
+of the kind followed at any colour depth. `OpaqueRect` is painted and every
+other order still ends the session.
+
+**Interleaved RLE at 32 bits per pixel.** MS-RDPBCGR 2.2.9.1.1.3.1.2.2 makes a
+compressed 32 bpp bitmap planar. VRDE sends the interleaved orders of 3.1.9
+with a four byte pixel (blue, green, red, unused), and `flags` is the same
+`0x0401` Windows uses for planar. The depth cannot tell them apart and the
+first byte is ambiguous, so the planar decoder goes first and a stream it
+refuses has to be an exact fit for the other. At 15, 16 and 24 VRDE follows the
+specification.
+
+**No fast path input.** Its Input capability set has neither
+`INPUT_FLAG_FASTPATH_INPUT` nor `INPUT_FLAG_FASTPATH_INPUT2`, which it is
+entitled to leave out, and it resets the TCP connection on the first fast path
+event. The fallback `crates/rdp-pdu/src/input/slowpath.rs` describes was
+written and never called.
+
+The frames decoded at all four depths were compared with the hypervisor's own
+screenshot of the same desktop. At 24 and 32 they differ only where the desktop
+itself had moved on between the two.
+
+The order's colour bytes at 15 and 16 bits per pixel are read as a pixel of
+that depth. VRDE only ever sent black, so that reading is not confirmed.
 
 ## 2. Confirmed errors in the design documents
 

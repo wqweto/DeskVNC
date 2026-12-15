@@ -10,6 +10,16 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 
 ## [Unreleased]
 
+### Fixed
+
+* RDP: the VirtualBox remote display (VRDE) now shows its desktop (#148).
+  0.37.5 got as far as connecting, then stopped on the black rectangle
+  VirtualBox clears the screen with, or at 32 bits per pixel on its
+  bitmaps, which it compresses differently from Windows. Both are now
+  read, at every colour depth. Mouse and keyboard work there too: a server
+  that does not take the short form of input events now gets the long one,
+  where before the first mouse move would have closed the connection.
+
 ## [0.37.5] (2026-12-15)
 
 ### Added
