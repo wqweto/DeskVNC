@@ -1,0 +1,63 @@
+name: Windows test build
+
+# The desktop app for Windows as one unsigned exe, as fast as a runner can make
+# it, to try a branch on a real machine. No installers, no other platform, no
+# dvv or DeskVNC Support beside it, and a release profile traded for build
+# time. release.yml makes what people install.
+on:
+  workflow_dispatch:
+  push:
+    branches: [virtualbox-vrde]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # As in release.yml: the exe must start without the Visual C++ runtime.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  windows:
+    name: Windows (x64 exe)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      # Node and stable Rust come with the runner image.
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: ui
+
+      - name: Build the app
+        # Not bash: there Git's Perl comes first on the PATH, and it lacks the
+        # modules that the vendored OpenSSL is configured with. And not
+        # PowerShell, which takes the bare `--` for itself.
+        shell: cmd
+        env:
+          # No assembly in OpenSSL, so that the build needs no NASM.
+          OPENSSL_RUST_USE_NASM: "0"
+          # The repository holds two Tauri apps. Name the desktop one, or the
+          # CLI may pick mobile/src-tauri.
+          TAURI_APP_PATH: src-tauri
+          TAURI_FRONTEND_PATH: ui
+        run: npx --yes @tauri-apps/cli@2 build --no-bundle --target x86_64-pc-windows-msvc -- --locked
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskvncviewer-windows-x64-exe
+          path: target/x86_64-pc-windows-msvc/release/deskvncviewer.exe
+          if-no-files-found: error
+          retention-days: 14
