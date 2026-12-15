@@ -1090,8 +1090,9 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
         Ok(())
     }
 
-    /// Queue a batch of fast path input events, chunked so one PDU never
-    /// carries more than the count field can hold (MS-RDPBCGR 2.2.8.1.2).
+    /// Queue a batch of input events, chunked so one PDU never carries more
+    /// than the count field can hold (MS-RDPBCGR 2.2.8.1.2), on the path the
+    /// server takes them.
     async fn send_input(
         &mut self,
         events: Vec<rdp_pdu::input::fastpath::FastPathInputEvent>,
@@ -1100,7 +1101,15 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             return Ok(());
         }
         for chunk in events.chunks(input::MAX_EVENTS) {
-            let bytes = input::encode(chunk)?;
+            let bytes = if self.input.takes_fast_path() {
+                input::encode(chunk)?
+            } else {
+                let body = input::encode_slow_path(chunk)?;
+                self.encode_share_data(ShareDataPdu::Other {
+                    pdu_type2: rdp_pdu::rdp::share::pdu_type2::INPUT,
+                    body: rdp_pdu::io::Payload::new(&body),
+                })?
+            };
             self.send(Outbound::Frame(bytes)).await?;
         }
         Ok(())
@@ -1112,25 +1121,28 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
     /// request, and this is the same idea: ask the server to resend everything
     /// it thinks is already on screen.
     fn encode_refresh(&self) -> Result<Bytes> {
-        use rdp_pdu::io::{Encode, Writer};
         use rdp_pdu::rdp::control::{Rectangle16, RefreshRectPdu};
 
         let (w, h) = self.activated.desktop;
-        let pdu = SharePdu::data(
-            self.channels.user_channel_id,
-            self.activated.share_id,
-            ShareDataPdu::RefreshRect(RefreshRectPdu {
-                areas: vec![Rectangle16 {
-                    left: 0,
-                    top: 0,
-                    // `TS_RECTANGLE16` is inclusive on the right and bottom
-                    // edges, like `TS_BITMAP_DATA` and unlike a surface
-                    // command (MS-RDPBCGR 2.2.11.2.1).
-                    right: w.saturating_sub(1),
-                    bottom: h.saturating_sub(1),
-                }],
-            }),
-        );
+        self.encode_share_data(ShareDataPdu::RefreshRect(RefreshRectPdu {
+            areas: vec![Rectangle16 {
+                left: 0,
+                top: 0,
+                // `TS_RECTANGLE16` is inclusive on the right and bottom
+                // edges, like `TS_BITMAP_DATA` and unlike a surface
+                // command (MS-RDPBCGR 2.2.11.2.1).
+                right: w.saturating_sub(1),
+                bottom: h.saturating_sub(1),
+            }],
+        }))
+    }
+
+    /// One Share Data PDU on the I/O channel, framed for the wire
+    /// (MS-RDPBCGR 2.2.8.1.1.1.2).
+    fn encode_share_data(&self, data: ShareDataPdu<'_>) -> Result<Bytes> {
+        use rdp_pdu::io::{Encode, Writer};
+
+        let pdu = SharePdu::data(self.channels.user_channel_id, self.activated.share_id, data);
         let mut body = Vec::with_capacity(pdu.size());
         pdu.encode_checked(&mut Writer::new(&mut body))?;
         activate::send_data_request(
@@ -1326,7 +1338,8 @@ mod tests {
             share_id: 0x0010_3ea9,
             server_pdu_source: 0x03ea,
             desktop: (64, 64),
-            server_input_flags: rdp_pdu::rdp::capabilities::input_flags::MOUSEX
+            server_input_flags: rdp_pdu::rdp::capabilities::input_flags::FASTPATH_INPUT2
+                | rdp_pdu::rdp::capabilities::input_flags::MOUSEX
                 | rdp_pdu::rdp::capabilities::input_flags::MOUSE_HWHEEL,
             bits_per_pixel: 32,
         }
@@ -1398,6 +1411,41 @@ mod tests {
                 compression_header: None,
                 data: Payload::new(BITMAP_24),
             }],
+        }
+    }
+
+    /// The path the server's Input capability set allows is the path a key
+    /// press takes (MS-RDPBCGR 2.2.7.1.6). VirtualBox sets neither fast path
+    /// flag and resets the connection when it gets one anyway (#148).
+    #[tokio::test]
+    async fn input_takes_the_slow_path_when_the_server_has_no_fast_one() {
+        use rdp_pdu::input::slowpath::{SlowPathInputEvent, SlowPathInputPdu};
+        use rdp_pdu::rdp::capabilities::input_flags;
+
+        for (flags, fast) in [
+            (input_flags::FASTPATH_INPUT, true),
+            (input_flags::FASTPATH_INPUT2, true),
+            (input_flags::SCANCODES, false),
+        ] {
+            let (tx, mut rx) = mpsc::channel(crate::transport::writer::WRITER_QUEUE);
+            let mut rl = loop_with(&[][..], tx);
+            rl.input = Input::new((64, 64), flags, false);
+            let press = rl.input.key(0, Some(0x1e), true);
+            rl.send_input(press).await.expect("queues");
+            let Ok(Outbound::Frame(bytes)) = rx.try_recv() else {
+                panic!("expected a frame");
+            };
+            // `0x03` is the TPKT version, which no fast path header can be.
+            assert_eq!(bytes[0] != 0x03, fast, "flags {flags:#x}");
+            if fast {
+                continue;
+            }
+            let want =
+                SlowPathInputPdu::new(vec![SlowPathInputEvent::key(0x1e, true, false, false)]);
+            let mut body = Vec::new();
+            want.encode_checked(&mut Writer::new(&mut body))
+                .expect("encodes");
+            assert!(bytes.ends_with(&body), "{bytes:02x?}");
         }
     }
 

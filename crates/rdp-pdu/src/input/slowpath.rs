@@ -17,12 +17,14 @@
 //!
 //! Slow path input is the fallback. It is used only when the server's Input
 //! capability set lacks `INPUT_FLAG_FASTPATH_INPUT` (MS-RDPBCGR 2.2.7.1.6),
-//! which no modern server does, and it is implemented because such servers
-//! exist and the fallback is short (PRDRDP/13 §5.3).
+//! which the VirtualBox remote display does: it drops the connection on the
+//! first fast path event (#148). [`SlowPathInputEvent::from_fast_path`] is
+//! how the session gets here, since it builds its events in the other form.
 //!
 //! Tail rule (PRDRDP/13 §2.5): exact. An event body is a fixed six bytes and
 //! a leftover byte means we mis-parsed, so the decoder rejects it.
 
+use super::fastpath::{keyboard_flags as fast_keyboard_flags, FastPathInputEvent};
 use super::{keyboard_flags, MAX_INPUT_EVENTS};
 use crate::io::{Decode, Encode, PduError, PduResult, Reader, Writer};
 
@@ -140,6 +142,41 @@ impl SlowPathInputEvent {
             flags |= keyboard_flags::EXTENDED1;
         }
         Self::Scancode { flags, code }
+    }
+
+    /// The same event in this path's form, or `None` for the one the slow path
+    /// has no message for: a QoE timestamp, which is a measurement and not
+    /// input.
+    ///
+    /// The keyboard flags are the reason this is a function and not a copy:
+    /// the same three sit at different bits in the two forms.
+    #[must_use]
+    pub const fn from_fast_path(event: &FastPathInputEvent) -> Option<Self> {
+        Some(match *event {
+            FastPathInputEvent::Scancode { flags, code } => Self::key(
+                code as u16,
+                flags & fast_keyboard_flags::RELEASE == 0,
+                flags & fast_keyboard_flags::EXTENDED != 0,
+                flags & fast_keyboard_flags::EXTENDED1 != 0,
+            ),
+            FastPathInputEvent::Unicode { flags, code } => Self::Unicode {
+                flags: if flags & fast_keyboard_flags::RELEASE == 0 {
+                    0
+                } else {
+                    keyboard_flags::RELEASE
+                },
+                code,
+            },
+            FastPathInputEvent::Mouse { flags, x, y } => Self::Mouse { flags, x, y },
+            FastPathInputEvent::MouseX { flags, x, y } => Self::MouseX { flags, x, y },
+            FastPathInputEvent::RelativeMouse { flags, dx, dy } => {
+                Self::MouseRelative { flags, dx, dy }
+            }
+            FastPathInputEvent::Sync { toggle_flags } => Self::Sync {
+                toggle_flags: toggle_flags as u32,
+            },
+            FastPathInputEvent::QoeTimestamp { .. } => return None,
+        })
     }
 
     /// `messageType` for this event.
@@ -395,6 +432,51 @@ mod tests {
         let mut r = Reader::new(&buf);
         assert_eq!(SlowPathInputPdu::decode(&mut r).unwrap(), value);
         assert!(r.is_empty());
+    }
+
+    /// A key keeps its prefix and its direction across the two forms, whose
+    /// flag bits have nothing in common.
+    #[test]
+    fn a_fast_path_event_keeps_its_meaning() {
+        for (down, extended, extended1) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let fast = FastPathInputEvent::key(0x1d, down, extended, extended1).unwrap();
+            assert_eq!(
+                SlowPathInputEvent::from_fast_path(&fast),
+                Some(SlowPathInputEvent::key(0x1d, down, extended, extended1))
+            );
+        }
+        assert_eq!(
+            SlowPathInputEvent::from_fast_path(&FastPathInputEvent::Unicode {
+                flags: fast_keyboard_flags::RELEASE,
+                code: 0x0416,
+            }),
+            Some(SlowPathInputEvent::Unicode {
+                flags: 0x8000,
+                code: 0x0416,
+            })
+        );
+        assert_eq!(
+            SlowPathInputEvent::from_fast_path(&FastPathInputEvent::Mouse {
+                flags: pointer_flags::MOVE,
+                x: 640,
+                y: 480,
+            }),
+            Some(SlowPathInputEvent::Mouse {
+                flags: pointer_flags::MOVE,
+                x: 640,
+                y: 480,
+            })
+        );
+        assert_eq!(
+            SlowPathInputEvent::from_fast_path(&FastPathInputEvent::QoeTimestamp { timestamp: 1 }),
+            None
+        );
     }
 
     /// Every event is twelve bytes whatever its type, which is the property

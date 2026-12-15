@@ -26,8 +26,9 @@ use std::collections::HashSet;
 
 use bytes::Bytes;
 use rdp_pdu::input::fastpath::{encode_fastpath_input, fastpath_input_size, FastPathInputEvent};
+use rdp_pdu::input::slowpath::{SlowPathInputEvent, SlowPathInputPdu};
 use rdp_pdu::input::{pointer_flags, pointer_x_flags, wheel_rotation_flags, WHEEL_DELTA};
-use rdp_pdu::io::Writer;
+use rdp_pdu::io::{Encode, Writer};
 use rdp_pdu::rdp::capabilities::input_flags;
 
 use crate::error::Result;
@@ -128,6 +129,17 @@ impl Input {
             last_mask: 0,
             last_pos: None,
         }
+    }
+
+    /// True when the server takes Fast-Path Input Event PDUs
+    /// (MS-RDPBCGR 2.2.7.1.6).
+    ///
+    /// Either flag says so: the second only adds the `numberEvents` byte, and
+    /// a server may set it alone. One that sets neither must be sent the slow
+    /// path, and VirtualBox resets the connection when it is not (#148).
+    #[must_use]
+    pub const fn takes_fast_path(&self) -> bool {
+        self.server_flags & (input_flags::FASTPATH_INPUT | input_flags::FASTPATH_INPUT2) != 0
     }
 
     /// Adopt a new desktop size after a Deactivate All and a fresh capability
@@ -518,7 +530,29 @@ pub fn encode(events: &[FastPathInputEvent]) -> Result<Bytes> {
     Ok(Bytes::from(out))
 }
 
-/// The most events one Fast-Path Input Event PDU can carry
+/// Encode a batch of events as the body of a Client Input Event PDU, the slow
+/// path (MS-RDPBCGR 2.2.8.1.1.3.1).
+///
+/// Only the body: unlike the fast path this one travels inside a Share Data
+/// PDU, and the run loop holds the share id that goes on it.
+///
+/// # Errors
+///
+/// [`RdpError::Pdu`](crate::error::RdpError::Pdu) when the batch cannot be
+/// framed, which the caller has already made impossible by chunking.
+pub fn encode_slow_path(events: &[FastPathInputEvent]) -> Result<Vec<u8>> {
+    let pdu = SlowPathInputPdu::new(
+        events
+            .iter()
+            .filter_map(SlowPathInputEvent::from_fast_path)
+            .collect(),
+    );
+    let mut out = Vec::with_capacity(pdu.size());
+    pdu.encode_checked(&mut Writer::new(&mut out))?;
+    Ok(out)
+}
+
+/// The most events one input PDU can carry, on either path
 /// (MS-RDPBCGR 2.2.8.1.2).
 ///
 /// The run loop chunks a longer batch rather than returning an error into the
