@@ -70,6 +70,23 @@ async fn main() {
             height: h,
         };
     }
+    // `RDP_DEPTH=24` asks for that many bits per pixel the way a host
+    // profile's colour depth does. The depth picks the bitmap codec, so this
+    // is how each one is checked against a real server.
+    if let Ok(depth) = std::env::var("RDP_DEPTH") {
+        options.rdp_mut().color_depth = match depth.trim() {
+            "15" => remote_core::RdpColorDepth::Bpp15,
+            "16" => remote_core::RdpColorDepth::Bpp16,
+            "24" => remote_core::RdpColorDepth::Bpp24,
+            "32" => remote_core::RdpColorDepth::Bpp32,
+            _ => remote_core::RdpColorDepth::Auto,
+        };
+    }
+    // `RDP_NLA=0` lets the probe carry on with TLS alone against a server
+    // that has no CredSSP, such as the VirtualBox remote display.
+    if std::env::var("RDP_NLA").as_deref() == Ok("0") {
+        options.rdp_mut().nla = remote_core::NlaPolicy::AllowFallback;
+    }
     // `RDP_LEGACY_TLS=1` asks for the OpenSSL legacy backend the way a host
     // profile's `legacyTls` switch does, so the probe can reach a TLS 1.0
     // listener (or a server that offers only CBC suites) without a profile
