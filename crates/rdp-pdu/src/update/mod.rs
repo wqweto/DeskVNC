@@ -20,6 +20,7 @@
 //! cannot pass one where the other belongs (PRDRDP/13 §5.7).
 
 pub mod fastpath;
+pub mod orders;
 pub mod slowpath;
 pub mod surface;
 

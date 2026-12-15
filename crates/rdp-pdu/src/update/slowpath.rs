@@ -25,9 +25,11 @@
 //! [`GraphicsUpdate::decode_body`].
 //!
 //! Tail rule (PRDRDP/13 §2.5): exact for the pointer PDU, whose bodies are
-//! fixed. A graphics update's orders body is opaque and takes whatever is
-//! left, because we never advertise orders and cannot parse one.
+//! fixed. A graphics update's `orderData` is opaque here and takes whatever is
+//! left, because reading it needs the state of the orders before it, which
+//! [`super::orders::OrderDecoder`] keeps.
 
+use super::orders::OrdersUpdate;
 use super::{BitmapUpdate, PaletteUpdate, PointerKind, PointerUpdate};
 use crate::io::{Decode, Encode, Payload, PduError, PduResult, Reader, Writer};
 
@@ -73,9 +75,10 @@ pub enum GraphicsUpdate<'a> {
     /// We never advertise order support, so this should not arrive, and it
     /// is carried rather than rejected because its length is known and
     /// PRDRDP/13 §2.7 rule 3 says a decoder preserves what it can rather
-    /// than desyncing the stream. Refusing it is `rdp-core`'s decision
-    /// (PRDRDP/04 §8.4).
-    Orders(Payload<'a>),
+    /// than desyncing the stream. What to do about it is `rdp-core`'s
+    /// decision: it paints the one order [`super::orders`] reads and refuses
+    /// the rest (PRDRDP/04 §8.4).
+    Orders(OrdersUpdate<'a>),
     /// `UPDATETYPE_BITMAP` (2.2.9.1.1.3.1.2).
     Bitmap(BitmapUpdate<'a>),
     /// `UPDATETYPE_PALETTE` (2.2.9.1.1.3.1.1).
@@ -123,7 +126,18 @@ impl<'a> GraphicsUpdate<'a> {
     ) -> PduResult<Self> {
         let at = r.offset();
         match update_type {
-            update_type::ORDERS => Ok(Self::Orders(Payload::new(r.rest()))),
+            update_type::ORDERS => {
+                // `pad2OctetsA`, `numberOrders`, `pad2OctetsB`
+                // (MS-RDPEGDI 2.2.2.1). The fast path has no pads and reads
+                // its own.
+                r.skip(2, Self::NAME)?;
+                let count = r.u16(Self::NAME)?;
+                r.skip(2, Self::NAME)?;
+                Ok(Self::Orders(OrdersUpdate {
+                    count,
+                    data: Payload::new(r.rest()),
+                }))
+            }
             update_type::BITMAP => Ok(Self::Bitmap(BitmapUpdate::decode(r)?)),
             update_type::PALETTE => Ok(Self::Palette(Box::new(PaletteUpdate::decode(r)?))),
             update_type::SYNCHRONIZE => {
@@ -145,7 +159,7 @@ impl<'a> GraphicsUpdate<'a> {
     #[must_use]
     pub fn body_size(&self) -> usize {
         match self {
-            Self::Orders(payload) => payload.len(),
+            Self::Orders(orders) => 6 + orders.data.len(),
             Self::Bitmap(update) => update.size(),
             Self::Palette(update) => update.size(),
             Self::Synchronize => 2,
@@ -159,8 +173,11 @@ impl<'a> GraphicsUpdate<'a> {
     /// instead, so it does not call this for a synchronize.
     pub fn encode_body(&self, w: &mut Writer<'_>) -> PduResult<()> {
         match self {
-            Self::Orders(payload) => {
-                w.bytes(payload.as_slice());
+            Self::Orders(orders) => {
+                w.u16(0);
+                w.u16(orders.count);
+                w.u16(0);
+                w.bytes(orders.data.as_slice());
                 Ok(())
             }
             Self::Bitmap(update) => update.encode(w),
@@ -293,7 +310,10 @@ mod tests {
             GraphicsUpdate::Bitmap(bitmap_update()),
             GraphicsUpdate::Palette(Box::<PaletteUpdate>::default()),
             GraphicsUpdate::Synchronize,
-            GraphicsUpdate::Orders(Payload::new(&[0xde, 0xad, 0xbe, 0xef])),
+            GraphicsUpdate::Orders(OrdersUpdate {
+                count: 3,
+                data: Payload::new(&[0xde, 0xad, 0xbe, 0xef]),
+            }),
         ]
     }
 
@@ -418,9 +438,10 @@ mod tests {
         for value in graphics_samples() {
             let buf = encoded(&value);
             for cut in 0..buf.len() {
-                // An orders body is opaque and takes whatever is left, so a
-                // truncated one is a shorter payload rather than an error.
-                if matches!(value, GraphicsUpdate::Orders(_)) && cut >= 2 {
+                // `orderData` is opaque and takes whatever is left, so once
+                // its header is whole a truncated one is a shorter payload
+                // rather than an error.
+                if matches!(value, GraphicsUpdate::Orders(_)) && cut >= 8 {
                     continue;
                 }
                 assert!(

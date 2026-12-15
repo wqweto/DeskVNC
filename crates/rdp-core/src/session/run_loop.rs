@@ -181,7 +181,11 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             framer,
             outbound,
             channels,
-            graphics: Graphics::new(activated.desktop),
+            graphics: {
+                let mut graphics = Graphics::new(activated.desktop);
+                graphics.set_color_depth(activated.bits_per_pixel);
+                graphics
+            },
             input: Input::new(activated.desktop, activated.server_input_flags, view_only),
             text_pacer: input::TextPacer::default(),
             reassembler: FastPathReassembler::new(),
@@ -706,6 +710,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                     });
                 }
                 self.graphics.reset(settled.desktop);
+                self.graphics.set_color_depth(settled.bits_per_pixel);
                 self.input.set_desktop(settled.desktop);
                 self.activated = settled;
             }
@@ -1273,13 +1278,11 @@ fn route_graphics(
         // nothing to a client that keeps no drawing state.
         GraphicsUpdate::Synchronize => Ok(()),
         // PRDRDP/04 §8.4: a server that sends drawing orders after being told
-        // `orderSupport` is all zero is broken, and painting nothing while the
-        // user watches a frozen screen is worse than saying so.
-        GraphicsUpdate::Orders(_) => Err(RdpError::Protocol(
-            "the server sent GDI drawing orders, which this client told it were not supported \
-             (MS-RDPBCGR 2.2.7.1.3, PRDRDP/04 §8.4)"
-                .to_owned(),
-        )),
+        // `orderSupport` is all zero is broken. The one such server we know
+        // only clears the desktop with them, so that is painted; painting
+        // nothing for the rest while the user watches a frozen screen is
+        // worse than saying so, and those still end the session.
+        GraphicsUpdate::Orders(orders) => graphics.orders(orders, rects),
     }
 }
 
@@ -1325,6 +1328,7 @@ mod tests {
             desktop: (64, 64),
             server_input_flags: rdp_pdu::rdp::capabilities::input_flags::MOUSEX
                 | rdp_pdu::rdp::capabilities::input_flags::MOUSE_HWHEEL,
+            bits_per_pixel: 32,
         }
     }
 

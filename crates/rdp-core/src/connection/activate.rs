@@ -90,6 +90,10 @@ pub struct Activated {
     /// (MS-RDPBCGR 2.2.7.1.6), which gates the horizontal wheel and the
     /// extended pointer buttons on the input path (PRDRDP/05 §3.3, §3.4).
     pub server_input_flags: u16,
+    /// The session's colour depth, the `preferredBitsPerPixel` of the server's
+    /// Bitmap capability set. Bitmaps carry their own; a drawing order's
+    /// colour does not.
+    pub bits_per_pixel: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +417,10 @@ pub fn activated_from(
         .map(|b| (b.desktop_width, b.desktop_height))
         .filter(|(w, h)| *w != 0 && *h != 0)
         .unwrap_or(fallback_desktop);
+    let bits_per_pixel = demand
+        .capabilities
+        .bitmap()
+        .map_or(32, |b| b.preferred_bits_per_pixel);
     let server_input_flags = match demand.capabilities.find(capability_set_type::INPUT) {
         Some(CapabilitySet::Input(set)) => set.input_flags,
         _ => 0,
@@ -422,6 +430,7 @@ pub fn activated_from(
         server_pdu_source: pdu_source,
         desktop,
         server_input_flags,
+        bits_per_pixel,
     }
 }
 

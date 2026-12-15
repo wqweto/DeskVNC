@@ -25,6 +25,7 @@
 //! wrong neighbour and produce a picture that looks almost right.
 
 use rdp_codecs::{planar, rle, uncompressed, DstView, OutFormat, Palette, PixelFormat, RowOrder};
+use rdp_pdu::update::orders::{OpaqueRect, OrderDecoder, OrdersUpdate};
 use rdp_pdu::update::{
     and_mask_len, and_mask_row_len, xor_mask_len, xor_mask_row_len, BitmapData, BitmapUpdate,
     ColorPointer, PaletteUpdate, PointerUpdate, COLOR_POINTER_BPP,
@@ -45,18 +46,33 @@ const DST_BPP: usize = 4;
 /// cursor beats a dropped session.
 pub const POINTER_CACHE: usize = 64;
 
+/// Rows in one rectangle of a solid fill. A fill of the whole desktop leaves
+/// here as bands of this height and not as one value, for the invariant at the
+/// top of this file.
+const FILL_BAND: u16 = 64;
+
+/// How many desktops' worth of pixels the fills of one orders update may
+/// paint. One or two bytes on the wire repeat the last fill, so without a
+/// ceiling a hostile server turns one update into gigabytes.
+const FILL_BUDGET: u64 = 4;
+
 /// The decoding half of one connection.
 ///
-/// Holds the three things a legacy session has to carry between updates: the
-/// session palette, the codec scratch buffers, and the pointer cache. All
-/// three are reset by a Deactivate All, because the server is entitled to
-/// rebuild the share underneath them.
+/// Holds what a legacy session has to carry between updates: the session
+/// palette, the drawing order state, the codec scratch buffers, and the
+/// pointer cache. A Deactivate All resets them, because the server is entitled
+/// to rebuild the share underneath them.
 pub struct Graphics {
     /// The desktop size, which every rectangle is checked against before a
     /// decode runs.
     desktop: (u16, u16),
-    /// The session palette, which applies to 8 bpp bitmaps and 8 bpp pointers
-    /// and to nothing else (PRDRDP/04 §2.7).
+    /// The session's colour depth, which is how a drawing order's colour is
+    /// read. Bitmaps name their own.
+    bits_per_pixel: u16,
+    /// The last drawing order, which the next one is encoded against.
+    orders: OrderDecoder,
+    /// The session palette, which applies to 8 bpp bitmaps, 8 bpp pointers and
+    /// 8 bpp order colours and to nothing else (PRDRDP/04 §2.7).
     palette: Palette,
     /// Wire format scratch for the interleaved RLE decoder, which writes wire
     /// pixels in wire row order and hands them to the converter.
@@ -89,6 +105,8 @@ impl Graphics {
     pub fn new(desktop: (u16, u16)) -> Self {
         Self {
             desktop,
+            bits_per_pixel: 32,
+            orders: OrderDecoder::new(),
             palette: Palette::default(),
             rle_scratch: Vec::new(),
             planar_scratch: planar::PlanarScratch::default(),
@@ -105,13 +123,20 @@ impl Graphics {
     /// Adopt a new desktop size after a Deactivate All and a fresh capability
     /// exchange (MS-RDPBCGR 2.2.3.1).
     ///
-    /// The palette and the pointer cache go with it: the share is being
-    /// rebuilt and nothing that was true of the old one is guaranteed of the
-    /// new one.
+    /// The palette, the order state and the pointer cache go with it: the
+    /// share is being rebuilt and nothing that was true of the old one is
+    /// guaranteed of the new one.
     pub fn reset(&mut self, desktop: (u16, u16)) {
         self.desktop = desktop;
+        self.orders = OrderDecoder::new();
         self.palette = Palette::default();
         self.pointers.fill(None);
+    }
+
+    /// Adopt the colour depth the capability exchange settled on, which is
+    /// how a drawing order's colour is read. Bitmaps name their own.
+    pub fn set_color_depth(&mut self, bits_per_pixel: u16) {
+        self.bits_per_pixel = bits_per_pixel;
     }
 
     /// Replace the session palette from a `TS_UPDATE_PALETTE`
@@ -123,6 +148,45 @@ impl Graphics {
             };
             self.palette.set(index, entry.red, entry.green, entry.blue);
         }
+    }
+
+    /// Paint the solid fills of one orders update (MS-RDPEGDI 2.2.2).
+    ///
+    /// # Errors
+    ///
+    /// [`RdpError::Protocol`] for an order that is not a solid fill, and for
+    /// an update that paints the desktop over and over.
+    pub fn orders(
+        &mut self,
+        update: &OrdersUpdate<'_>,
+        rects: &mut Vec<DecodedRect>,
+    ) -> Result<()> {
+        let desktop = self.desktop;
+        let (bits_per_pixel, palette) = (self.bits_per_pixel, &self.palette);
+        let mut budget = FILL_BUDGET * u64::from(desktop.0) * u64::from(desktop.1);
+        self.orders
+            .decode(update, |fill| {
+                let Some(rect) = fill_rect(&fill, desktop) else {
+                    return Ok(());
+                };
+                let area = u64::from(rect.width) * u64::from(rect.height);
+                budget = budget.checked_sub(area).ok_or_else(|| {
+                    RdpError::Protocol(
+                        "one drawing orders update fills the desktop too many times".to_owned(),
+                    )
+                })?;
+                let color = fill_color(fill.color, bits_per_pixel, palette)?;
+                push_fill(rects, rect, color);
+                Ok(())
+            })
+            .map_err(|e| match e {
+                RdpError::Pdu { message, .. } => RdpError::Protocol(format!(
+                    "the server sent GDI drawing orders, which this client told it were not \
+                     supported, and not only the solid fills it can paint anyway: {message} \
+                     (MS-RDPBCGR 2.2.7.1.3, PRDRDP/04 §8.4)"
+                )),
+                other => other,
+            })
     }
 
     /// Decode one bitmap update into dirty rectangles and their union
@@ -342,6 +406,72 @@ pub fn union(rects: &[DecodedRect]) -> Rect {
     rects
         .iter()
         .fold(Rect::new(0, 0, 0, 0), |acc, r| acc.union(&r.rect))
+}
+
+/// The part of a fill that is on the desktop and inside its clip, or `None`
+/// when nothing is.
+fn fill_rect(fill: &OpaqueRect, (desktop_w, desktop_h): (u16, u16)) -> Option<Rect> {
+    // Exclusive edges in `i32`, so no sum of wire fields can overflow.
+    let (mut left, mut top) = (i32::from(fill.left), i32::from(fill.top));
+    let mut right = left + i32::from(fill.width);
+    let mut bottom = top + i32::from(fill.height);
+    if let Some(b) = &fill.bounds {
+        left = left.max(i32::from(b.left));
+        top = top.max(i32::from(b.top));
+        right = right.min(i32::from(b.right) + 1);
+        bottom = bottom.min(i32::from(b.bottom) + 1);
+    }
+    left = left.max(0);
+    top = top.max(0);
+    right = right.min(i32::from(desktop_w));
+    bottom = bottom.min(i32::from(desktop_h));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    Some(Rect::new(
+        u16::try_from(left).ok()?,
+        u16::try_from(top).ok()?,
+        u16::try_from(right - left).ok()?,
+        u16::try_from(bottom - top).ok()?,
+    ))
+}
+
+/// A drawing order's colour as one RGBA pixel.
+///
+/// The three bytes are a pixel of the session's depth, so the bitmap converter
+/// reads them, except that at 24 and 32 bits per pixel they are red first
+/// where a bitmap is blue first (MS-RDPEGDI 2.2.2.2.1.1.2.5).
+fn fill_color(color: [u8; 3], bits_per_pixel: u16, palette: &Palette) -> Result<[u8; DST_BPP]> {
+    let [a, b, c] = color;
+    let (bpp, wire) = match bits_per_pixel {
+        8 => (8, [a, 0, 0]),
+        15 => (15, color),
+        16 => (16, color),
+        _ => (24, [c, b, a]),
+    };
+    let failed = |e: rdp_codecs::DecodeError| {
+        RdpError::Protocol(format!(
+            "a drawing order's colour at {bits_per_pixel} bits per pixel did not convert: {e}"
+        ))
+    };
+    let mut pixel = [0u8; DST_BPP];
+    let fmt = PixelFormat::from_legacy_bpp(bpp).map_err(|e| failed(e.into()))?;
+    let mut dst = DstView::packed(&mut pixel, 1, 1, OutFormat::Rgba, RowOrder::TopDown)
+        .map_err(|e| failed(e.into()))?;
+    uncompressed::decode(fmt, &wire, wire.len(), palette, &mut dst).map_err(failed)?;
+    Ok(pixel)
+}
+
+/// A solid rectangle, in bands of [`FILL_BAND`] rows.
+fn push_fill(rects: &mut Vec<DecodedRect>, rect: Rect, color: [u8; DST_BPP]) {
+    for at in (0..rect.height).step_by(usize::from(FILL_BAND)) {
+        let height = FILL_BAND.min(rect.height - at);
+        let pixels = usize::from(rect.width) * usize::from(height);
+        rects.push(DecodedRect {
+            rect: Rect::new(rect.x, rect.y + at, rect.width, height),
+            payload: RectPayload::Rgba(color.repeat(pixels)),
+        });
+    }
 }
 
 /// Copy the top left `dest_w` by `dest_h` pixels out of a packed RGBA image
@@ -693,6 +823,86 @@ mod tests {
             })
             .expect_err("no codec at 4 bpp");
         assert!(err.to_string().contains("4 bits per pixel"), "{err}");
+    }
+
+    fn orders(count: u16, data: &[u8]) -> OrdersUpdate<'_> {
+        OrdersUpdate {
+            count,
+            data: Payload::new(data),
+        }
+    }
+
+    /// The first update VirtualBox 7.0 sends, at 1024 by 768: the whole
+    /// desktop, black, and in bands rather than as one value (#148).
+    #[test]
+    fn the_virtualbox_clear_paints_the_desktop_black() {
+        let wire = [
+            0x0d, 0x0a, 0x0c, 0x0c, 0xff, 0x03, 0xff, 0x02, 0x00, 0x04, 0x00, 0x03,
+        ];
+        let mut g = Graphics::new((1024, 768));
+        let mut rects = Vec::new();
+        g.orders(&orders(1, &wire), &mut rects).expect("paints");
+        assert_eq!(union(&rects), Rect::new(0, 0, 1024, 768));
+        assert_eq!(rects.len(), 768 / usize::from(FILL_BAND));
+        for r in &rects {
+            let pixels = rgba(r).expect("rgba");
+            let count = 1024 * usize::from(r.rect.height);
+            assert_eq!(pixels, [0, 0, 0, 255].repeat(count));
+        }
+    }
+
+    /// Clipped by its bounds on the left and by the desktop on the right and
+    /// below, and red at every depth.
+    #[test]
+    fn a_fill_is_clipped_and_its_colour_follows_the_session_depth() {
+        for (bpp, color) in [
+            (32u16, [0xffu8, 0x00, 0x00]),
+            (24, [0xff, 0x00, 0x00]),
+            (16, [0x00, 0xf8, 0x00]),
+            (15, [0x00, 0x7c, 0x00]),
+        ] {
+            let mut wire = vec![0x0d, 0x0a, 0x7f];
+            // Bounds: left 2, right 200, bottom 200, top left at zero.
+            wire.extend_from_slice(&[0x0d, 2, 0, 200, 0, 200, 0]);
+            // Left -8, top 60, 100 by 100.
+            wire.extend_from_slice(&[0xf8, 0xff, 60, 0, 100, 0, 100, 0]);
+            wire.extend_from_slice(&color);
+            let mut g = Graphics::new((64, 64));
+            g.set_color_depth(bpp);
+            let mut rects = Vec::new();
+            g.orders(&orders(1, &wire), &mut rects).expect("paints");
+            assert_eq!(rects.len(), 1);
+            assert_eq!(rects[0].rect, Rect::new(2, 60, 62, 4));
+            assert_eq!(
+                rgba(&rects[0]).expect("rgba"),
+                [255, 0, 0, 255].repeat(62 * 4),
+                "{bpp} bpp"
+            );
+        }
+    }
+
+    /// One byte repeats a full desktop fill, so the count is not a bound.
+    #[test]
+    fn an_update_that_repaints_the_desktop_without_end_is_refused() {
+        let mut wire = vec![0x09, 0x0a, 0x0c, 64, 0, 64, 0];
+        wire.extend([0x41].repeat(1000));
+        let mut g = Graphics::new((64, 64));
+        let mut rects = Vec::new();
+        let err = g
+            .orders(&orders(1001, &wire), &mut rects)
+            .expect_err("too many");
+        assert!(err.to_string().contains("too many times"), "{err}");
+        assert_eq!(rects.len(), 4);
+    }
+
+    /// Any other order still ends the session and says why.
+    #[test]
+    fn an_order_that_is_not_a_fill_is_refused() {
+        let mut g = Graphics::new((64, 64));
+        let err = g
+            .orders(&orders(1, &[0x09, 0x00, 0x1f]), &mut Vec::new())
+            .expect_err("a DstBlt");
+        assert!(err.to_string().contains("drawing orders"), "{err}");
     }
 
     fn cursor(w: u16, h: u16, xor: &'static [u8], and: &'static [u8]) -> ColorPointer<'static> {

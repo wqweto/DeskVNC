@@ -23,6 +23,7 @@
 //! and the next record starts immediately after it, so a PDU whose records do
 //! not tile its body exactly is a `LengthMismatch`.
 
+use super::orders::OrdersUpdate;
 use super::slowpath::GraphicsUpdate;
 use super::{system_pointer, PointerKind, PointerUpdate};
 use crate::input::fastpath::{
@@ -39,7 +40,7 @@ use crate::io::{Decode, Encode, Payload, PduError, PduResult, Reader, Writer};
 /// `TS_POINTER_PDU.messageType` instead, with different numbers.
 pub mod update_code {
     /// `FASTPATH_UPDATETYPE_ORDERS`. We never advertise order support
-    /// (PRDRDP/04 §8.4).
+    /// (PRDRDP/04 §8.4) and VirtualBox sends one anyway ([`super::super::orders`]).
     pub const ORDERS: u8 = 0x0;
     /// `FASTPATH_UPDATETYPE_BITMAP`.
     pub const BITMAP: u8 = 0x1;
@@ -562,7 +563,18 @@ impl<'a> FastPathUpdate<'a> {
     pub fn decode_body(update_code: u8, data: &'a [u8]) -> PduResult<Self> {
         let mut r = Reader::new(data);
         let update = match update_code {
-            update_code::ORDERS | update_code::BITMAP | update_code::PALETTE => {
+            // The one graphics body with no `updateType` in front: it starts
+            // at `numberOrders` (MS-RDPEGDI 2.2.2.2), without the pads the
+            // slow path has either. VirtualBox's first update settles it:
+            // `01 00 0d 0a ..` is a count of one and then an `OpaqueRect`.
+            update_code::ORDERS => {
+                let count = r.u16(Self::NAME)?;
+                Self::Graphics(GraphicsUpdate::Orders(OrdersUpdate {
+                    count,
+                    data: Payload::new(r.rest()),
+                }))
+            }
+            update_code::BITMAP | update_code::PALETTE => {
                 // The fast path body still carries its own two octet
                 // `updateType`, even though the four bit update code in the
                 // header already said the same thing (MS-RDPBCGR 2.2.9.1.2.1.1
@@ -669,6 +681,8 @@ impl<'a> FastPathUpdate<'a> {
             // update code has already said everything the slow path's two
             // pad bytes say.
             Self::Graphics(GraphicsUpdate::Synchronize) => 0,
+            // `numberOrders` and nothing else in front.
+            Self::Graphics(GraphicsUpdate::Orders(orders)) => 2 + orders.data.len(),
             // Two for the `updateType` the body carries, which `encode_body`
             // writes and `decode_body` reads.
             Self::Graphics(update) => 2 + update.body_size(),
@@ -682,6 +696,11 @@ impl<'a> FastPathUpdate<'a> {
     pub fn encode_body(&self, w: &mut Writer<'_>) -> PduResult<()> {
         match self {
             Self::Graphics(GraphicsUpdate::Synchronize) => Ok(()),
+            Self::Graphics(GraphicsUpdate::Orders(orders)) => {
+                w.u16(orders.count);
+                w.bytes(orders.data.as_slice());
+                Ok(())
+            }
             Self::Graphics(update) => {
                 // Symmetric with `decode_body`: the two octet `updateType`
                 // is part of the fast path body, so a mock server that omits
@@ -712,6 +731,10 @@ mod tests {
             FastPathUpdate::Graphics(GraphicsUpdate::Bitmap(bitmap_update())),
             FastPathUpdate::Graphics(GraphicsUpdate::Palette(Box::<PaletteUpdate>::default())),
             FastPathUpdate::Graphics(GraphicsUpdate::Synchronize),
+            FastPathUpdate::Graphics(GraphicsUpdate::Orders(OrdersUpdate {
+                count: 3,
+                data: Payload::new(&[0xde, 0xad, 0xbe, 0xef]),
+            })),
             FastPathUpdate::SurfaceCommands(Payload::new(&[1, 2, 3, 4])),
             FastPathUpdate::Pointer(PointerUpdate::System(system_pointer::NULL)),
             FastPathUpdate::Pointer(PointerUpdate::System(system_pointer::DEFAULT)),
@@ -735,6 +758,20 @@ mod tests {
         update.encode_body(&mut Writer::new(&mut buf)).unwrap();
         assert_eq!(buf.len(), update.body_size());
         buf
+    }
+
+    /// The first update VirtualBox 7.0 sends for a 1024 by 768 desktop,
+    /// captured 2026-12-15 (#148). Read as a bitmap body it claimed
+    /// `updateType` 1 and ended the session.
+    #[test]
+    fn a_real_fast_path_orders_update_starts_at_its_count() {
+        let body = hex::decode("01000d0a0c0cff03ff0200040003").unwrap();
+        let update = FastPathUpdate::decode_body(update_code::ORDERS, &body).unwrap();
+        let FastPathUpdate::Graphics(GraphicsUpdate::Orders(orders)) = update else {
+            panic!("expected orders, got {update:?}");
+        };
+        assert_eq!(orders.count, 1);
+        assert_eq!(orders.data.as_slice(), &body[2..]);
     }
 
     /// The first bitmap update a real Windows 11 host sends, header included,
