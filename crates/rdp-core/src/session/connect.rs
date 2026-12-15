@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::connection;
 use crate::error::{RdpError, Result};
 use crate::options::ResolvedOptions;
+use crate::session::fit::{FitState, Sizing, MEASURE_DESKTOP};
 use crate::session::run_loop::{Attempt, RunLoop};
 use crate::session::settings::RdpSessionSettings;
 use crate::session::Continuity;
@@ -72,6 +73,18 @@ pub async fn run_once(
     if opts.desktop_wanted != opts.desktop {
         settings.requested_size = Some(opts.desktop_wanted);
     }
+    // A guest that did not take that size is measured, and then asked for the
+    // one it has (`crate::session::fit`). Neither is a size the user wants, so
+    // neither is remembered with the settings.
+    let fit = std::mem::take(&mut carry.fit);
+    if let Some(desktop) = match fit.sizing {
+        Sizing::Ask => None,
+        Sizing::Measure => Some(MEASURE_DESKTOP),
+        Sizing::Exact(width, height) => Some((width, height)),
+    } {
+        opts.desktop = desktop;
+        opts.desktop_wanted = desktop;
+    }
     // A redirection told us to present its `LoadBalanceInfo` as the routing
     // token of the next Connection Request (MS-RDPBCGR 3.2.5.3.1), and may
     // have handed over credentials for an RDSTLS sign in (5.4.5.3). Both are
@@ -108,7 +121,21 @@ pub async fn run_once(
         remote_core::PinScheme::RdpTls,
         carry.vouched.iter().cloned(),
     );
-    let established = establish(&dial, &opts, arc, events, commands, cancel, &mut ask).await;
+    let established = if fit.is_refit() {
+        let measuring = fit.sizing == Sizing::Measure;
+        filtered(
+            events,
+            |event| match event {
+                SessionEvent::StateChanged(_) => false,
+                SessionEvent::DesktopResize { .. } => !measuring,
+                _ => true,
+            },
+            async |events| establish(&dial, &opts, arc, &events, commands, cancel, &mut ask).await,
+        )
+        .await
+    } else {
+        establish(&dial, &opts, arc, events, commands, cancel, &mut ask).await
+    };
     // Kept whatever happened next, because the supervisor may well dial
     // again after a failure that came after the approval.
     ask.pin_trusted(&mut carry.trusted);
@@ -147,22 +174,53 @@ pub async fn run_once(
     // options for the rest of the session.
     opts.rdstls = None;
 
-    remote_core::emit_state(events, SessionState::Connected).await?;
+    if !fit.is_refit() {
+        remote_core::emit_state(events, SessionState::Connected).await?;
+    }
     // What `STABLE_UPTIME` is measured from: a connection that stayed up long
     // enough proves the network is fine and resets the backoff ladder
     // (`remote_core::reconnect`).
     *connected_at = Some(std::time::Instant::now());
-    run_connected(
-        framer,
-        connected,
-        &opts,
-        settings.view_only,
-        carry,
-        events,
-        commands,
-        cancel,
-    )
-    .await
+    let pump = async |events: &mpsc::Sender<SessionEvent>| {
+        run_connected(
+            framer,
+            connected,
+            &opts,
+            settings.view_only,
+            fit,
+            carry,
+            events,
+            commands,
+            cancel,
+        )
+        .await
+    };
+    if fit.sizing == Sizing::Measure {
+        filtered(events, |_| false, async |events| pump(&events).await).await
+    } else {
+        pump(events).await
+    }
+}
+
+/// Run `session` with an event channel that lets through what `keep` says.
+///
+/// For a connection that continues the one before it: the user is looking at
+/// the last one's picture and must not be told that we are connecting.
+async fn filtered<T>(
+    events: &mpsc::Sender<SessionEvent>,
+    keep: impl Fn(&SessionEvent) -> bool,
+    session: impl AsyncFnOnce(mpsc::Sender<SessionEvent>) -> T,
+) -> T {
+    let (tx, mut rx) = mpsc::channel(events.max_capacity());
+    let relay = async {
+        while let Some(event) = rx.recv().await {
+            // A shell that is gone shows up where the session emits next.
+            if keep(&event) && remote_core::emit(events, event).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::join!(session(tx), relay).0
 }
 
 /// Open a connection and run the sequence on it, asking the user for
@@ -336,6 +394,7 @@ async fn run_connected(
     connected: connection::Connected,
     opts: &ResolvedOptions,
     view_only: bool,
+    fit: FitState,
     carry: &mut Continuity,
     events: &mpsc::Sender<SessionEvent>,
     commands: &mut mpsc::Receiver<ClientCommand>,
@@ -367,6 +426,7 @@ async fn run_connected(
         received,
         sent,
     );
+    run_loop.set_fit(fit);
     let outcome = run_loop
         .run(connected.pending, events, commands, cancel)
         .await;
@@ -382,6 +442,9 @@ async fn run_connected(
     }
     if let Some(redirect) = run_loop.take_redirect() {
         carry.redirect = Some(redirect);
+    }
+    if let Some(fit) = run_loop.take_refit() {
+        carry.fit = fit;
     }
 
     // The teardown queued `Outbound::Shutdown`, so the writer task is either

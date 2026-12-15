@@ -54,6 +54,7 @@ use crate::connection::ChannelMap;
 use crate::error::{RdpError, Result};
 use crate::options::ResolvedOptions;
 use crate::session::cookie::ReconnectCookie;
+use crate::session::fit::FitState;
 use crate::session::graphics::Graphics;
 use crate::session::input::{self, Input};
 use crate::session::redirect::Redirection;
@@ -71,6 +72,9 @@ pub enum RunOutcome {
         /// True for `rn-user-requested`, which is a logoff and not a failure.
         user_requested: bool,
     },
+    /// We ended it, to come back at a size that fits the guest
+    /// ([`crate::session::fit`]).
+    Refit,
 }
 
 /// The pump's outcome, named for what the supervisor does with it.
@@ -88,6 +92,8 @@ enum Step {
     Cancelled,
     /// The pause after a character of forwarded text is over.
     TextGap,
+    /// Time to see what size the guest turned out to be.
+    Fit,
 }
 
 /// The connected state pump.
@@ -140,6 +146,8 @@ pub struct RunLoop<R> {
     /// A Server Redirection this session was told to follow
     /// (MS-RDPBCGR 2.2.13.1).
     redirect: Option<Redirection>,
+    /// What the next connection has to do about the guest's size.
+    refit: Option<FitState>,
     received: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
     /// The last figures reported, so a tick reports a delta rather than a
@@ -193,6 +201,7 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             cookie: None,
             cookie_discarded: false,
             redirect: None,
+            refit: None,
             opts,
             activated,
             received,
@@ -225,6 +234,16 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
     /// The redirection this session was told to follow, if any.
     pub fn take_redirect(&mut self) -> Option<Redirection> {
         self.redirect.take()
+    }
+
+    /// Say what this connection is for. Before [`Self::run`].
+    pub fn set_fit(&mut self, state: FitState) {
+        self.graphics.set_fit(state);
+    }
+
+    /// What the next connection is for, after [`RunOutcome::Refit`].
+    pub fn take_refit(&mut self) -> Option<FitState> {
+        self.refit.take()
     }
 
     /// Queue bytes for the writer task. Never writes to the socket.
@@ -302,13 +321,19 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
             // everything else carries on. The commands stay queued in order,
             // so a key that follows the text still follows it.
             let text_hold = self.text_pacer.hold_until(tokio::time::Instant::now());
+            let fit_due = self.graphics.fit().due();
+            // A measuring connection lives for a moment and has another
+            // desktop, so commands wait for the one after it.
+            let take_commands = text_hold.is_none() && !self.graphics.fit().measuring();
             let step = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Step::Cancelled,
+                () = tokio::time::sleep_until(fit_due.unwrap_or_else(tokio::time::Instant::now)),
+                    if fit_due.is_some() => Step::Fit,
                 framed = self.framer.read() => Step::Pdu(framed),
                 () = tokio::time::sleep_until(text_hold.unwrap_or_else(tokio::time::Instant::now)),
                     if text_hold.is_some() => Step::TextGap,
-                cmd = commands.recv(), if text_hold.is_none() => Step::Command(cmd),
+                cmd = commands.recv(), if take_commands => Step::Command(cmd),
                 _ = stats_tick.tick() => Step::Tick,
             };
 
@@ -345,6 +370,22 @@ impl<R: AsyncRead + Unpin> RunLoop<R> {
                 }
                 Step::Tick => self.tick(events).await?,
                 Step::TextGap => {}
+                Step::Fit => {
+                    if let Some(next) = self.graphics.fit().decide() {
+                        tracing::info!(
+                            desktop = ?self.activated.desktop,
+                            next = ?next.sizing,
+                            "connecting again for the guest's own size"
+                        );
+                        self.refit = Some(next);
+                        // The next connection does not know what is held here,
+                        // so nothing may stay down in the guest.
+                        let held = self.input.release_all();
+                        self.send_input(held).await?;
+                        self.teardown().await;
+                        return Ok(RunOutcome::Refit);
+                    }
+                }
             }
         }
     }

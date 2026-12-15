@@ -356,6 +356,20 @@ itself had moved on between the two.
 The order's colour bytes at 15 and 16 bits per pixel are read as a pixel of
 that depth. VRDE only ever sent black, so that reading is not confirmed.
 
+**A desktop size that is not the guest's.** Demand Active repeats the size the
+client asked for, whatever the guest does with it. VRDE passes the size on as a
+video mode hint, centres the guest on the desktop where it is smaller, and cuts
+it off at the right and the bottom where it is larger. There is no request that
+returns the guest's size: 0 by 0 is accepted and leaves the guest alone, and
+then nothing is painted either. `crates/rdp-core/src/session/fit.rs` reads the
+size off the black clear above and the tiles that follow it. Both come again
+each time the guest changes mode, which is also the only notice of that.
+
+Checked against a guest stuck at 1024 by 768 and one that switches VESA and
+text modes on demand, sizes from 1 by 1 to 32766 by 32766. Not checked: that a
+guest with working Guest Additions refuses the 16384 by 16384 that is asked for
+while measuring. It is more than the video memory VirtualBox can give it.
+
 ## 2. Confirmed errors in the design documents
 
 Each of these was found by implementing against the document, and each is a case

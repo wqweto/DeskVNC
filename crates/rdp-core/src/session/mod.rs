@@ -27,6 +27,7 @@
 
 pub mod connect;
 pub mod cookie;
+pub mod fit;
 pub mod graphics;
 pub mod input;
 pub mod redirect;
@@ -46,6 +47,7 @@ use crate::connection::rdstls::RdstlsCredentials;
 use crate::error::RdpError;
 use crate::options::ResolvedOptions;
 use crate::session::cookie::ReconnectCookie;
+use crate::session::fit::FitState;
 use crate::session::redirect::Redirection;
 use crate::session::run_loop::Attempt;
 use crate::session::settings::RdpSessionSettings;
@@ -199,6 +201,10 @@ pub struct Continuity {
     /// without a question and a target with its own key is asked about as a
     /// new one.
     pub vouched: Vec<String>,
+    /// In and out: what is known about a guest that does not take the size it
+    /// is asked for ([`crate::session::fit`]). Forgotten when an attempt
+    /// fails, since the next one may find the guest in better shape.
+    pub fit: FitState,
 }
 
 impl Continuity {
@@ -297,7 +303,10 @@ impl ConnectOnce for RdpConnect {
             .await
             {
                 Ok(outcome) => outcome,
-                Err(e) => return absorb_failure(&mut self.options, e),
+                Err(e) => {
+                    self.carry.fit = FitState::default();
+                    return absorb_failure(&mut self.options, e);
+                }
             };
             Ok(absorb_attempt(&mut self.options, &mut self.carry, outcome))
         })
@@ -386,6 +395,9 @@ pub fn absorb_attempt(
             redirect.apply(options, &mut carry.routing_token, &mut carry.rdstls);
             RunOutcome::Reattempt { why }
         }
+        None if outcome == Attempt::Refit => RunOutcome::Reattempt {
+            why: format!("the guest has its own size: {:?}", carry.fit.sizing),
+        },
         // A logoff and an administrative close are both deliberate, and
         // reconnecting into a session the far end just ended is a loop. A
         // dropped socket is not this: it arrives as
@@ -506,6 +518,25 @@ mod tests {
             );
             assert_eq!(carry.vouched, vec![BROKER_KEY.to_owned()]);
         }
+    }
+
+    /// Coming back for the guest's own size is neither a logoff nor a
+    /// failure, and takes what was learned with it.
+    #[test]
+    fn a_refit_goes_round_again_and_keeps_the_size() {
+        use crate::session::fit::Sizing;
+
+        let mut options = ConnectOptions::rdp("192.0.2.10", 3389);
+        let mut carry = Continuity {
+            fit: FitState {
+                sizing: Sizing::Exact(1024, 768),
+                ..FitState::default()
+            },
+            ..Continuity::default()
+        };
+        let outcome = absorb_attempt(&mut options, &mut carry, Attempt::Refit);
+        assert!(matches!(outcome, RunOutcome::Reattempt { .. }));
+        assert_eq!(carry.fit.sizing, Sizing::Exact(1024, 768));
     }
 
     /// A handover on the same machine (GNOME Remote Login, or a farm whose

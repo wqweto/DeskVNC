@@ -19,6 +19,12 @@ to stored data and to the IPC contract between the Rust core and the frontend.
   read, at every colour depth. Mouse and keyboard work there too: a server
   that does not take the short form of input events now gets the long one,
   where before the first mouse move would have closed the connection.
+* RDP: a VirtualBox guest that does not take the size of the window is shown
+  whole and at its own size (#148). Without working Guest Additions, or
+  while it starts, a guest keeps its resolution, and VirtualBox cut off what
+  did not fit and put black beside the rest without saying so. DeskVNC now
+  finds out the guest's size about a second after connecting, and again
+  whenever the guest changes it.
 
 ## [0.37.5] (2026-12-15)
 

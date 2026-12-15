@@ -358,6 +358,9 @@ pub async fn supervise<C: ConnectOnce>(
             ever_connected = true;
             if t.elapsed() >= STABLE_UPTIME {
                 attempts_made = 0;
+                // Likewise a session that was up for a while is not a loop,
+                // however many times it has been asked to start over.
+                chained = 0;
             }
         }
 
@@ -1112,6 +1115,32 @@ mod tests {
             other => panic!("expected a terminal state, got {other:?}"),
         }
     }
+
+    /// A session that starts over now and then through a long day is not that
+    /// chain. The RDP driver does it when a VirtualBox guest changes mode.
+    #[tokio::test]
+    async fn reattempts_after_a_long_session_are_not_a_chain() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let mut script: Vec<_> = (0..MAX_CHAINED_REATTEMPTS * 3)
+            .map(|_| Ok(RunOutcome::Reattempt { why: "size".into() }))
+            .collect();
+        script.push(Ok(RunOutcome::UserDisconnect));
+        let conn = Scripted {
+            policy: fast_policy(),
+            script,
+            absorbed: 0,
+            held: Some(STABLE_UPTIME),
+            gate: None,
+        };
+        supervise("t".into(), conn, tx, cmd_rx, CancellationToken::new()).await;
+
+        match states(&mut rx).await.last() {
+            Some(SessionState::Disconnected { reason, .. }) => assert_eq!(reason, "Disconnected"),
+            other => panic!("expected the user's own disconnect, got {other:?}"),
+        }
+    }
+
     /// The identifier travels beside the sentence, so the UI matches a token
     /// and shows prose. Matching on the prose instead makes every copy edit a
     /// silent behaviour change (PRDRDP/07 §6.15).

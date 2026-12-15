@@ -33,6 +33,7 @@ use rdp_pdu::update::{
 use remote_core::{CursorShape, DecodedRect, Rect, RectPayload, SessionEvent};
 
 use crate::error::{RdpError, Result};
+use crate::session::fit::{Fit, FitState};
 
 /// Bytes per pixel in everything this module emits.
 const DST_BPP: usize = 4;
@@ -71,6 +72,8 @@ pub struct Graphics {
     bits_per_pixel: u16,
     /// The last drawing order, which the next one is encoded against.
     orders: OrderDecoder,
+    /// Watches what is painted for a guest that is not the desktop's size.
+    fit: Fit,
     /// The session palette, which applies to 8 bpp bitmaps, 8 bpp pointers and
     /// 8 bpp order colours and to nothing else (PRDRDP/04 §2.7).
     palette: Palette,
@@ -111,6 +114,7 @@ impl Graphics {
             desktop,
             bits_per_pixel: 32,
             orders: OrderDecoder::new(),
+            fit: Fit::new(FitState::default(), desktop),
             palette: Palette::default(),
             rle_scratch: Vec::new(),
             planar_scratch: planar::PlanarScratch::default(),
@@ -134,8 +138,19 @@ impl Graphics {
     pub fn reset(&mut self, desktop: (u16, u16)) {
         self.desktop = desktop;
         self.orders = OrderDecoder::new();
+        self.fit = Fit::new(self.fit.state(), desktop);
         self.palette = Palette::default();
         self.pointers.fill(None);
+    }
+
+    /// Say what this connection is for, before it paints anything.
+    pub fn set_fit(&mut self, state: FitState) {
+        self.fit = Fit::new(state, self.desktop);
+    }
+
+    /// The watch on the guest's size (see [`crate::session::fit`]).
+    pub fn fit(&mut self) -> &mut Fit {
+        &mut self.fit
     }
 
     /// Adopt the colour depth the capability exchange settled on, which is
@@ -168,6 +183,7 @@ impl Graphics {
     ) -> Result<()> {
         let desktop = self.desktop;
         let (bits_per_pixel, palette) = (self.bits_per_pixel, &self.palette);
+        let fit = &mut self.fit;
         let mut budget = FILL_BUDGET * u64::from(desktop.0) * u64::from(desktop.1);
         self.orders
             .decode(update, |fill| {
@@ -180,6 +196,10 @@ impl Graphics {
                         "one drawing orders update fills the desktop too many times".to_owned(),
                     )
                 })?;
+                fit.filled(rect);
+                if fit.measuring() {
+                    return Ok(());
+                }
                 let color = fill_color(fill.color, bits_per_pixel, palette)?;
                 push_fill(rects, rect, color);
                 Ok(())
@@ -253,6 +273,11 @@ impl Graphics {
                 desktop_h,
                 "dropping a bitmap rectangle outside the desktop"
             );
+            return Ok(None);
+        }
+
+        self.fit.painted(rect);
+        if self.fit.measuring() {
             return Ok(None);
         }
 
@@ -935,6 +960,49 @@ mod tests {
             let count = 1024 * usize::from(r.rect.height);
             assert_eq!(pixels, [0, 0, 0, 255].repeat(count));
         }
+    }
+
+    /// A measuring connection asks for a desktop of a gigabyte. What is
+    /// painted on it is looked at and not decoded.
+    #[test]
+    fn a_measuring_connection_paints_nothing() {
+        use crate::session::fit::{Sizing, MEASURE_DESKTOP};
+
+        let (w, h) = MEASURE_DESKTOP;
+        let mut g = Graphics::new(MEASURE_DESKTOP);
+        g.set_fit(FitState {
+            sizing: Sizing::Measure,
+            ..FitState::default()
+        });
+        let mut clear = vec![0x09, 0x0a, 0x0c];
+        clear.extend_from_slice(&w.to_le_bytes());
+        clear.extend_from_slice(&h.to_le_bytes());
+        let mut rects = Vec::new();
+        g.orders(&orders(1, &clear), &mut rects).expect("looks");
+
+        let (x, y) = ((w - 64) / 2, (h - 64) / 2);
+        let tile = BitmapUpdate {
+            rectangles: vec![BitmapData {
+                dest: RectInclusive {
+                    left: x,
+                    top: y,
+                    right: x + 63,
+                    bottom: y + 63,
+                },
+                width: 64,
+                height: 64,
+                bits_per_pixel: 32,
+                flags: 0x0401,
+                compression_header: None,
+                data: Payload::new(b"no codec reads this"),
+            }],
+        };
+        rects.extend(g.bitmap_update(&tile).expect("looks").0);
+        assert!(rects.is_empty());
+        assert_eq!(
+            g.fit().decide().map(|next| next.sizing),
+            Some(Sizing::Exact(64, 64))
+        );
     }
 
     /// Clipped by its bounds on the left and by the desktop on the right and
